@@ -1,0 +1,190 @@
+#include <ESP8266WiFi.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// 128x32 OLED Tanımlamaları
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 32
+#define OLED_RESET    -1
+#define SCREEN_ADDRESS 0x3C // Çalışmazsa 0x3D deneyin
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// Wi-Fi Bilgileriniz
+const char* ssid = "Wifi_Adi";
+const char* password = "Wifi_Sifre";
+
+// Buzzer Ayarları
+#define BUZZER_PIN D5
+
+// *** SES ÇOK AZSA BURAYI DEĞİŞTİRİN ***
+// Buzzerınız 3.3V/5V'a direkt bağlayınca sürekli ötüyorsa "true" (Aktif),
+// sadece "tık" sesi veriyorsa "false" (Pasif) yapın.
+#define AKTIF_BUZZER false  
+
+// Pasif buzzer için en yüksek ses veren frekans (genelde 2400-4000 Hz arası)
+#define BUZZER_FREQ 2700    
+
+// Sinyal Aralığı Ayarları (dBm)
+// Modemin hemen yanında %95-%100 görmüyorsanız RSSI_MAX değerini -40 veya -45 yapın.
+const int RSSI_MIN = -100;
+const int RSSI_MAX = -30;
+
+// Zamanlama Değişkenleri
+unsigned long lastBeepTime = 0;
+unsigned long lastDisplayTime = 0;
+const unsigned long displayInterval = 200; // Ekran ve sinyal 200ms'de bir güncellenir
+const unsigned long beepDuration = 70;     // Bip süresi (eskisi 20ms idi, bu yüzden kısık çıkıyordu)
+
+bool isBeeping = false;
+int signalPercent = 100;
+int32_t rssi = -30;
+
+// Buzzer Kontrol Fonksiyonları (Her zaman tam güçte sabit ses)
+void buzzerAc() {
+  if (AKTIF_BUZZER) {
+    digitalWrite(BUZZER_PIN, HIGH);
+  } else {
+    tone(BUZZER_PIN, BUZZER_FREQ);
+  }
+}
+
+void buzzerKapat() {
+  if (AKTIF_BUZZER) {
+    digitalWrite(BUZZER_PIN, LOW);
+  } else {
+    noTone(BUZZER_PIN);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  buzzerKapat();
+
+  // OLED Ekranı Başlat
+  if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    Serial.println(F("OLED baslatilamadi!"));
+    for (;;);
+  }
+
+  // Başlangıç Ekranı
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(15, 10);
+  display.println(F("WiFi Dedektor"));
+  display.setCursor(25, 20);
+  display.println(F("Baslatiliyor..."));
+  display.display();
+  delay(1500);
+
+  // Wi-Fi'ye Bağlan
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  display.clearDisplay();
+  display.setCursor(0, 10);
+  display.print(F("Baglaniyor: "));
+  display.display();
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    display.print(F("."));
+    display.display();
+  }
+
+  // Bağlantı Başarılı Uyarısı
+  buzzerAc();
+  delay(100);
+  buzzerKapat();
+  delay(100);
+  buzzerAc();
+  delay(150);
+  buzzerKapat();
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    // --- SİNYAL OKUMA VE OLED GÜNCELLEME (200ms'de bir) ---
+    if (currentMillis - lastDisplayTime >= displayInterval) {
+      lastDisplayTime = currentMillis;
+
+      rssi = WiFi.RSSI();
+      signalPercent = map(rssi, RSSI_MIN, RSSI_MAX, 0, 100);
+      signalPercent = constrain(signalPercent, 0, 100);
+
+      display.clearDisplay();
+
+      // 1. Satır: Sinyal Yüzde ve dBm
+      display.setTextSize(1);
+      display.setCursor(0, 0);
+      display.print(F("Sinyal: "));
+      display.print(signalPercent);
+      display.print(F("% ("));
+      display.print(rssi);
+      display.print(F("dBm)"));
+
+      // 2. Satır: Durum Mesajı
+      display.setCursor(0, 12);
+      if (signalPercent >= 95)      display.print(F("Durum: Yakin (Sessiz)"));
+      else if (signalPercent > 75)  display.print(F("Durum: Mukemmel"));
+      else if (signalPercent > 50)  display.print(F("Durum: Iyi"));
+      else if (signalPercent > 25)  display.print(F("Durum: Orta"));
+      else                          display.print(F("Durum: Zayif!"));
+
+      // 3. Bölüm: Sinyal Gösterge Çubuğu (Progress Bar)
+      int barWidth = map(signalPercent, 0, 100, 0, 124);
+      display.drawRect(0, 24, 128, 8, SSD1306_WHITE);
+      display.fillRect(2, 26, barWidth, 4, SSD1306_WHITE);
+
+      display.display();
+    }
+
+    // --- BUZZER MANTIĞI (%5 KADEMELİ, UZAKLAŞTIKÇA HIZLANAN) ---
+    if (signalPercent >= 95) {
+      // %95 - %100 arası tamamen sessiz
+      if (isBeeping) {
+        buzzerKapat();
+        isBeeping = false;
+      }
+    } else {
+      // Her %5'lik dilim bir kademe oluşturur (0 ile 18 arası toplam 19 kademe)
+      // %90-%94 -> basamak = 18 (en yavaş: 1940 ms)
+      // %85-%89 -> basamak = 17 (1840 ms)
+      // ...
+      // %5-%9   -> basamak = 1  (240 ms)
+      // %0-%4   -> basamak = 0  (en hızlı: 140 ms)
+      int basamak = signalPercent / 5;
+      unsigned long beepInterval = map(basamak, 0, 18, 140, 1940);
+
+      if (!isBeeping) {
+        if (currentMillis - lastBeepTime >= beepInterval) {
+          lastBeepTime = currentMillis;
+          buzzerAc();
+          isBeeping = true;
+        }
+      } else {
+        if (currentMillis - lastBeepTime >= beepDuration) {
+          buzzerKapat();
+          isBeeping = false;
+        }
+      }
+    }
+  } else {
+    // Bağlantı koptuysa buzzerı sustur (sürekli ötsün isterseniz buzzerAc() yapabilirsiniz)
+    if (isBeeping) {
+      buzzerKapat();
+      isBeeping = false;
+    }
+
+    display.clearDisplay();
+    display.setCursor(10, 10);
+    display.println(F("BAGLANTI KOPTU!"));
+    display.display();
+    delay(250);
+  }
+}
